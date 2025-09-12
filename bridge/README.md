@@ -2,8 +2,6 @@
 
 This Node.js application acts as a local bridge between your Websim page and the `nativefier` command-line tool. It listens for build requests from your browser client and executes them on your local machine.
 
-This bridge package is pre-configured for your project. **Do not share it**, as it contains an access token.
-
 ## Prerequisites
 
 - [Node.js](https://nodejs.org/) (Version 18.x or newer is recommended)
@@ -28,13 +26,14 @@ This bridge package is pre-configured for your project. **Do not share it**, as 
     npm install
     ```
 
-4.  **Run the server.**
+4.  **Run the server.** No extra arguments are needed!
 
     ```sh
     npm start
     ```
+    
+You should see a message saying `WebSocket server started on ws://localhost:3001`.
 
-You should see a message saying `Websim connection established. Bridge is active.`.
+**That's it!** Keep this terminal window open. Go back to your Websim page in your browser. The status on the webpage should change from "Disconnected" to "Connected". If it doesn't, refresh the page.
 
-**That's it!** Keep this terminal window open. Go back to your Websim page in your browser. The status on the webpage should change from "Disconnected" to "Connected" within about 10 seconds. If it doesn't, refresh the page.
 
