@@ -10,6 +10,7 @@ const APP_NAME_INPUT = document.getElementById('app-name');
 const BUILD_FORM = document.getElementById('build-form');
 const SUBMIT_BUTTON = document.getElementById('submit-build');
 
+const DOWNLOAD_BRIDGE_BUTTON = document.getElementById('download-bridge-button');
 const BRIDGE_STATUS = document.getElementById('bridge-status');
 const CREATOR_LOG = document.getElementById('creator-log');
 const REQUESTER_LOG = document.getElementById('requester-log');
@@ -55,6 +56,7 @@ function setupUI() {
     LOADING_VIEW.classList.add('hidden');
     if (isCreator) {
         CREATOR_PANEL.classList.remove('hidden');
+        DOWNLOAD_BRIDGE_BUTTON.classList.remove('hidden');
     } else {
         REQUESTER_PANEL.classList.remove('hidden');
     }
@@ -295,5 +297,6 @@ async function createBridgeZip() {
 }
 
 main();
-createBridgeZip();
 
+// Run zip creation immediately, it doesn't need to wait for main()
+createBridgeZip().catch(err => console.error("Failed to create bridge zip:", err));

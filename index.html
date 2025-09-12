@@ -10,8 +10,11 @@
 <body>
     <div id="app">
         <header>
-            <img src="logo.png" alt="App Builder Logo" class="logo">
-            <h1>Websim Native App Builder</h1>
+            <div class="header-content">
+                <img src="logo.png" alt="App Builder Logo" class="logo">
+                <h1>Websim Native App Builder</h1>
+            </div>
+            <a href="bridge.zip" download="websim-nativefier-bridge.zip" id="download-bridge-button" class="button primary hidden">Download Bridge</a>
         </header>
 
         <main>
@@ -19,9 +22,8 @@
             <div id="creator-panel" class="hidden">
                 <h2>Creator Admin Panel</h2>
                 <div class="card">
-                    <h3>Node.js Bridge</h3>
-                    <p>Download and run the Node.js bridge to process build requests. Follow the instructions in the README.md file inside the zip.</p>
-                    <a href="bridge.zip" download="websim-nativefier-bridge.zip" class="button">Download Bridge (.zip)</a>
+                    <h3>Node.js Bridge Status</h3>
+                    <p>If the bridge is disconnected, download it using the button in the top-right, then follow the included README to run it.</p>
                     <div class="status-box">
                         <strong>Bridge Status:</strong> <span id="bridge-status">Disconnected</span>
                     </div>
