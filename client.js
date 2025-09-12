@@ -373,16 +373,15 @@ async function createBridgeZip() {
     
     const packageJsonContent = `{
   "name": "websim-nativefier-bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Local bridge to run Nativefier for Websim.",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "install-nativefier": "npm install nativefier@latest"
+    "start": "node server.js"
   },
   "dependencies": {
     "archiver": "^7.0.1",
-    "nativefier": "^52.1.0",
+    "nativefier": "latest",
     "ws": "^8.17.0"
   }
 }`;
