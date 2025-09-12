@@ -11,19 +11,16 @@ const APP_NAME_INPUT = document.getElementById('app-name');
 const BUILD_FORM = document.getElementById('build-form');
 const SUBMIT_BUTTON = document.getElementById('submit-build');
 
-const DOWNLOAD_BRIDGE_BUTTON = document.getElementById('download-bridge-button');
 const BRIDGE_STATUS = document.getElementById('bridge-status');
 const CREATOR_LOG = document.getElementById('creator-log');
 const REQUESTER_LOG = document.getElementById('requester-log');
-
-const BRIDGE_WEBSOCKET_URL = "ws://127.0.0.1:3001";
-let bridgeSocket;
 
 let room;
 let isCreator = false;
 let creatorId = null;
 let currentUserId = null;
 let userProjects = []; // To store fetched projects
+let bridgeHeartbeatTimeout;
 
 function logTo(element, message, level = 'info') {
     const p = document.createElement('p');
@@ -52,13 +49,15 @@ async function main() {
     }
     
     room.onmessage = handleRoomMessages;
+    // For creators, handle presence update requests (build requests)
+    room.subscribePresenceUpdateRequests(handlePresenceUpdateRequest);
 }
 
 function setupUI() {
     LOADING_VIEW.classList.add('hidden');
     if (isCreator) {
         CREATOR_PANEL.classList.remove('hidden');
-        DOWNLOAD_BRIDGE_BUTTON.classList.remove('hidden');
+        // DOWNLOAD_BRIDGE_BUTTON.classList.remove('hidden');
     } else {
         REQUESTER_PANEL.classList.remove('hidden');
     }
@@ -104,34 +103,18 @@ async function setupRequester() {
 }
 
 function setupCreator() {
-    logTo(CREATOR_LOG, "Creator panel initialized. Waiting for bridge connection...");
-    connectToBridge();
-    
-    room.subscribePresenceUpdateRequests(handlePresenceUpdateRequest);
+    logTo(CREATOR_LOG, "Creator panel initialized. Waiting for bridge heartbeat...");
+    // No direct connection needed anymore. We wait for a message from the bridge.
+    resetHeartbeatTimer();
 }
 
-function connectToBridge() {
-    bridgeSocket = new WebSocket(BRIDGE_WEBSOCKET_URL);
-
-    bridgeSocket.onopen = () => {
-        BRIDGE_STATUS.textContent = "Connected";
-        BRIDGE_STATUS.style.color = 'var(--success-color)';
-        logTo(CREATOR_LOG, "Node.js bridge connected successfully.", 'success');
-    };
-
-    bridgeSocket.onclose = () => {
+function resetHeartbeatTimer() {
+    clearTimeout(bridgeHeartbeatTimeout);
+    bridgeHeartbeatTimeout = setTimeout(() => {
         BRIDGE_STATUS.textContent = "Disconnected. Is it running?";
         BRIDGE_STATUS.style.color = 'var(--error-color)';
-        logTo(CREATOR_LOG, "Bridge disconnected. Retrying in 5 seconds...", 'warn');
-        setTimeout(connectToBridge, 5000);
-    };
-    
-    bridgeSocket.onerror = (err) => {
-        console.error("Bridge WebSocket error:", err);
-        logTo(CREATOR_LOG, "Bridge connection error.", 'error');
-    };
-
-    bridgeSocket.onmessage = handleBridgeMessage;
+        logTo(CREATOR_LOG, "Bridge heartbeat lost. Please ensure the bridge is running.", 'warn');
+    }, 12000); // 12 seconds, allowing for some network delay
 }
 
 // Creator receives request from another user
@@ -140,97 +123,38 @@ function handlePresenceUpdateRequest(updateRequest, fromClientId) {
         const { url, platform, appName } = updateRequest;
         logTo(CREATOR_LOG, `Received build request from ${fromClientId.substring(0,6)} for ${appName} on ${platform}.`);
 
-        if (bridgeSocket && bridgeSocket.readyState === WebSocket.OPEN) {
-            const payload = { ...updateRequest, fromClientId };
-            bridgeSocket.send(JSON.stringify(payload));
-            
-            // Notify clients that build has started
-            room.send({
-                type: 'status-update',
-                requesterId: fromClientId,
-                message: `Build for '${appName}' on ${platform} has started...`,
-                level: 'info'
-            });
-
-        } else {
-            logTo(CREATOR_LOG, `Bridge not connected. Cannot process request.`, 'error');
-             room.send({
-                type: 'status-update',
-                requesterId: fromClientId,
-                message: `Build failed: Creator's bridge is not connected.`,
-                level: 'error'
-            });
-        }
+        // Forward this request to the local bridge via a room message
+        room.send({
+            type: 'bridge-command',
+            target: 'bridge', // So the bridge knows this message is for it
+            payload: { ...updateRequest, fromClientId }
+        });
+        
+        // Notify clients that build has been forwarded to the bridge
+        room.send({
+            type: 'status-update',
+            requesterId: fromClientId,
+            message: `Build for '${appName}' on ${platform} forwarded to the creator's bridge...`,
+            level: 'info'
+        });
     }
 }
 
-// Creator receives message from local bridge
-async function handleBridgeMessage(event) {
-    // Check if data is binary (the zip file)
-    if (event.data instanceof Blob) {
-        // The first part of the blob is our JSON metadata.
-        const blob = event.data;
-        
-        // Find the separator to distinguish JSON from the zip data
-        const separator = new TextEncoder().encode('\n---\n');
-        const dataArray = await blob.arrayBuffer();
-        
-        let separatorIndex = -1;
-        // Search for the separator in the ArrayBuffer
-        for (let i = 0; i < dataArray.byteLength - separator.byteLength + 1; i++) {
-            const subArray = new Uint8Array(dataArray, i, separator.byteLength);
-            if (subArray.every((val, index) => val === separator[index])) {
-                separatorIndex = i;
+// All clients listen for general room messages
+function handleRoomMessages(event) {
+    const { data, clientId } = event;
+
+    // --- Creator-specific message handling ---
+    if (isCreator && data.sender === 'bridge') {
+        switch(data.type) {
+            case 'bridge-heartbeat':
+                BRIDGE_STATUS.textContent = "Connected";
+                BRIDGE_STATUS.style.color = 'var(--success-color)';
+                resetHeartbeatTimer();
                 break;
-            }
-        }
-        
-        if (separatorIndex === -1) {
-            logTo(CREATOR_LOG, 'Could not parse build data from bridge.', 'error');
-            console.error('Separator not found in binary message from bridge.');
-            return;
-        }
-
-        const jsonPart = new TextDecoder().decode(new Uint8Array(dataArray, 0, separatorIndex));
-        const zipPart = new Blob([dataArray.slice(separatorIndex + separator.byteLength)], { type: 'application/zip' });
-
-        try {
-            const { fromClientId, appName } = JSON.parse(jsonPart);
-            const fileName = `${appName.replace(/[^a-zA-Z0-9\-]/g, '')}.zip`;
-            const file = new File([zipPart], fileName, { type: "application/zip" });
-
-            logTo(CREATOR_LOG, `Received ${fileName} from bridge. Uploading...`, 'info');
-            room.send({ type: 'status-update', requesterId: fromClientId, message: `Build for '${appName}' complete! Uploading file...` });
-
-            const url = await window.websim.upload(file);
-            logTo(CREATOR_LOG, `Upload complete! URL: ${url}`, 'success');
-            
-            // Send final link to user
-            room.send({ 
-                type: 'build-complete',
-                requesterId: fromClientId,
-                downloadUrl: url,
-                appName: appName
-            });
-
-        } catch (error) {
-            console.error("Upload or processing failed", error);
-            const errorMessage = `File processing/upload failed: ${error.message}`;
-            logTo(CREATOR_LOG, errorMessage, 'error');
-            try {
-                const { fromClientId, appName } = JSON.parse(jsonPart);
-                room.send({ type: 'status-update', requesterId: fromClientId, message: `Build for '${appName}' failed during upload.`, level: 'error' });
-            } catch(e) {
-                 // ignore if we can't even parse json
-            }
-        }
-    } else {
-        // Assume JSON for status updates
-        try {
-            const data = JSON.parse(event.data);
-            if (data.type === 'status') {
-                 logTo(CREATOR_LOG, `Bridge: ${data.message}`, data.level);
-                // Relay status to the requester
+            case 'bridge-log':
+                logTo(CREATOR_LOG, `Bridge: ${data.message}`, data.level);
+                 // Relay status to the requester if applicable
                 if (data.originalRequest && data.originalRequest.fromClientId) {
                     room.send({
                         type: 'status-update',
@@ -239,10 +163,42 @@ async function handleBridgeMessage(event) {
                         level: data.level
                     });
                 }
-            }
-        } catch (e) {
-            console.error('Invalid JSON from bridge:', event.data);
+                break;
+            case 'build-upload-complete':
+                 logTo(CREATOR_LOG, `Upload complete! URL: ${data.downloadUrl}`, 'success');
+                 // Send final link to user
+                 room.send({ 
+                     type: 'build-complete',
+                     requesterId: data.fromClientId,
+                     downloadUrl: data.downloadUrl,
+                     appName: data.appName
+                 });
+                break;
+             case 'build-upload-start':
+                 logTo(CREATOR_LOG, `Received build for '${data.appName}'. Uploading...`, 'info');
+                 room.send({
+                     type: 'status-update',
+                     requesterId: data.fromClientId,
+                     message: `Build for '${data.appName}' complete! Uploading file...`
+                 });
+                 break;
         }
+    }
+    
+    // --- Requester-specific message handling ---
+    // Only process messages intended for this client
+    if (data.requesterId && data.requesterId !== currentUserId) {
+        return; 
+    }
+    
+    switch (data.type) {
+        case 'status-update':
+            logTo(REQUESTER_LOG, data.message, data.level);
+            break;
+        case 'build-complete':
+            const message = `Build for '${data.appName}' is ready! <a href="${data.downloadUrl}" target="_blank" download>Download here</a>.`;
+            logTo(REQUESTER_LOG, message, 'success');
+            break;
     }
 }
 
@@ -347,25 +303,6 @@ function handleBuildRequest(e) {
     }, 3000);
 }
 
-// All clients listen for general room messages
-function handleRoomMessages(event) {
-    const { data } = event;
-    // Only process messages intended for this client
-    if (data.requesterId && data.requesterId !== currentUserId) {
-        return; 
-    }
-    
-    switch (data.type) {
-        case 'status-update':
-            logTo(REQUESTER_LOG, data.message, data.level);
-            break;
-        case 'build-complete':
-            const message = `Build for '${data.appName}' is ready! <a href="${data.downloadUrl}" target="_blank" download>Download here</a>.`;
-            logTo(REQUESTER_LOG, message, 'success');
-            break;
-    }
-}
-
 // Generate the bridge.zip file on the fly for download
 async function createBridgeZip() {
     const zip = new JSZip();
@@ -373,7 +310,7 @@ async function createBridgeZip() {
     
     const packageJsonContent = `{
   "name": "websim-nativefier-bridge",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Local bridge to run Nativefier for Websim.",
   "main": "server.js",
   "scripts": {
@@ -381,6 +318,7 @@ async function createBridgeZip() {
   },
   "dependencies": {
     "archiver": "^7.0.1",
+    "isomorphic-ws": "^5.0.0",
     "nativefier": "50.0.1",
     "ws": "^8.17.0"
   }

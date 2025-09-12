@@ -1,11 +1,14 @@
-const WebSocket = require('ws');
+const WebSocket = require('isomorphic-ws');
 const { exec } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const archiver = require('archiver');
+const { createReadStream, createWriteStream, readFile, rm } = require('fs');
+const { Readable } = require('stream');
+const { finished } = require('stream/promises');
 
-const PORT = 3001;
-const wss = new WebSocket.Server({ port: PORT });
+// This script needs to be run with the project ID and creator token as command-line arguments.
+// e.g., node server.js your-project-id-from-url your-creator-secret-token
 
 const BUILDS_DIR = path.join(__dirname, 'builds');
 
@@ -13,57 +16,143 @@ if (!fs.existsSync(BUILDS_DIR)) {
     fs.mkdirSync(BUILDS_DIR);
 }
 
-console.log(`WebSocket server started on ws://localhost:${PORT}`);
-console.log('Waiting for connection from the Websim client...');
+// --- Websim Connection Logic ---
+const WEBSIM_PROJECT_ID = process.argv[2];
+const WEBSIM_CREATOR_TOKEN = process.argv[3];
 
-wss.on('connection', ws => {
-    console.log('Client connected.');
+if (!WEBSIM_PROJECT_ID || !WEBSIM_CREATOR_TOKEN) {
+    console.error("FATAL: Missing project ID or creator token.");
+    console.error("Usage: npm start -- <WEBSIM_PROJECT_ID> <WEBSIM_CREATOR_TOKEN>");
+    console.error("You can get these from your project's 'Settings' -> 'API Access' tab.");
+    process.exit(1);
+}
 
-    ws.on('message', message => {
-        try {
-            const request = JSON.parse(message);
-            console.log('Received build request:', request);
-            handleBuildRequest(ws, request);
-        } catch (error) {
-            console.error('Failed to parse message:', error);
-            ws.send(JSON.stringify({ type: 'error', message: 'Invalid request format.' }));
+const WEBSIM_WSS_URL = `wss://connect.websim.com/v1/projects/${WEBSIM_PROJECT_ID}`;
+let ws;
+let clientId;
+let creatorId;
+
+function connectToWebsim() {
+    console.log(`Connecting to Websim room at ${WEBSIM_WSS_URL}...`);
+    ws = new WebSocket(WEBSIM_WSS_URL, {
+        headers: { Authorization: `Bearer ${WEBSIM_CREATOR_TOKEN}` }
+    });
+
+    ws.onopen = () => {
+        console.log("Websim connection established. Bridge is active.");
+        setInterval(sendHeartbeat, 10000); // Send a heartbeat every 10 seconds
+    };
+
+    ws.onmessage = (event) => {
+        const message = JSON.parse(event.data);
+        
+        // Capture our own client ID and the creator's ID on connection
+        if (message.type === 'connected') {
+            clientId = message.clientId;
+            creatorId = message.creatorId;
         }
+
+        // Listen for commands from the creator's browser client
+        if (message.type === 'message' && message.data.type === 'bridge-command' && message.clientId === creatorId) {
+             const request = message.data.payload;
+             console.log('Received build request from browser client:', request);
+             handleBuildRequest(request);
+        }
+    };
+    
+    ws.onclose = (event) => {
+        console.warn(`Websim connection closed. Code: ${event.code}, Reason: ${event.reason}`);
+        console.log("Attempting to reconnect in 5 seconds...");
+        setTimeout(connectToWebsim, 5000);
+    };
+
+    ws.onerror = (error) => {
+        console.error("Websim WebSocket error:", error.message);
+        // The onclose event will fire next, triggering a reconnect attempt.
+    };
+}
+
+// Function to send a message to the room
+function sendToRoom(data) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        const payload = {
+            type: 'message',
+            data: {
+                ...data,
+                sender: 'bridge', // Identify that this message is from the bridge
+            }
+        };
+        ws.send(JSON.stringify(payload));
+    }
+}
+
+// Sends a heartbeat to let the creator's browser know the bridge is alive
+function sendHeartbeat() {
+    sendToRoom({ type: 'bridge-heartbeat' });
+}
+// --- End Websim Connection Logic ---
+
+
+// --- File Upload Logic ---
+async function uploadFile(filePath, fileName) {
+    const stats = fs.statSync(filePath);
+    const fileSize = stats.size;
+    const fileStream = createReadStream(filePath);
+
+    const presignResponse = await fetch(`https://websim.com/api/v1/presigned-urls`, {
+        method: 'POST',
+        headers: { 
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${WEBSIM_CREATOR_TOKEN}`
+         },
+        body: JSON.stringify({ fileName, fileSize, contentType: 'application/zip' }),
     });
 
-    ws.on('close', () => {
-        console.log('Client disconnected.');
-    });
+    if (!presignResponse.ok) {
+        throw new Error(`Failed to get presigned URL: ${await presignResponse.text()}`);
+    }
+    const { uploadUrl, fileUrl } = await presignResponse.json();
 
-    ws.on('error', (error) => {
-        console.error('WebSocket error:', error);
+    const uploadResponse = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Length': fileSize, 'Content-Type': 'application/zip' },
+        body: fileStream,
     });
-});
+    
+    // Duplex stream fix for undici/node-fetch
+    // Wait for the stream to finish before checking the response
+    await finished(fileStream);
 
-async function handleBuildRequest(ws, request) {
+    if (!uploadResponse.ok) {
+        throw new Error(`Upload to S3 failed: ${await uploadResponse.text()}`);
+    }
+
+    return fileUrl;
+}
+// --- End File Upload Logic ---
+
+async function handleBuildRequest(request) {
     const { url, platform, appName, fromClientId } = request;
     const sanitizedAppName = appName.replace(/[^a-zA-Z0-9\-]/g, '');
-    // Use a unique directory for each build to prevent conflicts
     const outputDir = path.join(BUILDS_DIR, `${sanitizedAppName}-${platform}-${Date.now()}`);
 
     const sendStatus = (message, level = 'info') => {
         console.log(`[${level.toUpperCase()}] ${message}`);
-        // Ensure ws is still open before sending
-        if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'status', message, level, originalRequest: request }));
-        }
+        sendToRoom({
+            type: 'bridge-log',
+            message,
+            level,
+            originalRequest: request
+        });
     };
     
     sendStatus(`Starting build for ${appName} on ${platform}...`);
-
-    // Let the frontend know we've received the command and are starting the process.
-    // This helps the frontend pair the final binary blob with the original request.
-    ws.send(JSON.stringify({ type: 'build-command-response', originalRequest: request }));
 
     const nativefierCommand = `npx nativefier "${url}" "${outputDir}" --name "${appName}" --platform "${platform}" --arch "x64" --fast-quit`;
 
     sendStatus(`Executing: ${nativefierCommand}`);
 
-    exec(nativefierCommand, (error, stdout, stderr) => {
+    exec(nativefierCommand, async (error, stdout, stderr) => {
         if (error) {
             sendStatus(`Nativefier execution failed: ${error.message}`, 'error');
             console.error(`Nativefier stderr: ${stderr}`);
@@ -74,66 +163,7 @@ async function handleBuildRequest(ws, request) {
         sendStatus('Nativefier build successful. Zipping output...', 'success');
 
         const finalZipPath = path.join(BUILDS_DIR, `${sanitizedAppName}-${platform}.zip`);
-        const output = fs.createWriteStream(finalZipPath);
-        const archive = archiver('zip', {
-            zlib: { level: 9 } // Sets the compression level.
-        });
-
-        output.on('close', () => {
-            const totalBytes = archive.pointer();
-            sendStatus(`Zipping complete. Sending ${totalBytes} bytes.`, 'success');
-            
-            fs.readFile(finalZipPath, (err, data) => {
-                if (err) {
-                    sendStatus(`Failed to read zip file: ${err.message}`, 'error');
-                    return;
-                }
-
-                // Create a JSON payload with metadata
-                const metadata = JSON.stringify({
-                    fromClientId: request.fromClientId,
-                    appName: request.appName,
-                    platform: request.platform
-                });
-                
-                // Create a separator to distinguish metadata from file data
-                const separator = Buffer.from('\n---\n');
-
-                // Combine metadata, separator, and zip data into a single buffer
-                const combinedBuffer = Buffer.concat([Buffer.from(metadata), separator, data]);
-
-                // Send the combined buffer as a binary message
-                if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(combinedBuffer, { binary: true });
-                }
-                
-                // Cleanup build artifacts
-                fs.rm(outputDir, { recursive: true, force: true }, (rmErr) => {
-                    if(rmErr) console.error(`Failed to delete build directory: ${outputDir}`, rmErr);
-                });
-                fs.rm(finalZipPath, { force: true }, (rmErr) => {
-                    if(rmErr) console.error(`Failed to delete zip file: ${finalZipPath}`, rmErr);
-                });
-            });
-        });
-
-        archive.on('warning', (err) => {
-            if (err.code === 'ENOENT') {
-                console.warn('Archiver warning:', err);
-            } else {
-                sendStatus(`Archiver warning: ${err.message}`, 'warn');
-                throw err;
-            }
-        });
-
-        archive.on('error', (err) => {
-            sendStatus(`Archiving failed: ${err.message}`, 'error');
-            throw err;
-        });
-
-        archive.pipe(output);
-
-        // Nativefier creates the app in a sub-directory inside the outputDir. We need to find it.
+        
         try {
             const buildSubDirs = fs.readdirSync(outputDir, { withFileTypes: true })
                 .filter(dirent => dirent.isDirectory())
@@ -143,14 +173,59 @@ async function handleBuildRequest(ws, request) {
                  sendStatus(`Could not find app directory in ${outputDir}`, 'error');
                  return;
             }
-            // Usually there is only one directory, which contains the built app.
             const appDirName = buildSubDirs[0];
-            console.log(`Found app directory to zip: ${appDirName}`);
-            // Add the directory to the zip archive, placing its contents at the root of the zip.
-            archive.directory(path.join(outputDir, appDirName), false);
-            archive.finalize();
-        } catch (dirError) {
-            sendStatus(`Error reading build output directory: ${dirError.message}`, 'error');
+            const appDirPath = path.join(outputDir, appDirName);
+
+            // Zip the directory
+            await zipDirectory(appDirPath, finalZipPath);
+            sendStatus(`Zipping complete: ${finalZipPath}`, 'success');
+
+            // Upload the file
+            sendToRoom({
+                type: 'build-upload-start',
+                appName: appName,
+                fromClientId: fromClientId
+            });
+            const downloadUrl = await uploadFile(finalZipPath, path.basename(finalZipPath));
+
+            // Notify creator client of completion
+            sendToRoom({
+                type: 'build-upload-complete',
+                downloadUrl: downloadUrl,
+                appName: appName,
+                fromClientId: fromClientId,
+                platform: platform,
+            });
+
+        } catch (err) {
+            sendStatus(`An error occurred during zipping or uploading: ${err.message}`, 'error');
+            console.error(err);
+        } finally {
+            // Cleanup build artifacts
+            rm(outputDir, { recursive: true, force: true }, (rmErr) => {
+                if(rmErr) console.error(`Failed to delete build directory: ${outputDir}`, rmErr);
+            });
+            rm(finalZipPath, { force: true }, (rmErr) => {
+                if(rmErr) console.error(`Failed to delete zip file: ${finalZipPath}`, rmErr);
+            });
         }
     });
 }
+
+function zipDirectory(sourceDir, outPath) {
+    const archive = archiver('zip', { zlib: { level: 9 }});
+    const stream = createWriteStream(outPath);
+
+    return new Promise((resolve, reject) => {
+        archive
+            .directory(sourceDir, false)
+            .on('error', err => reject(err))
+            .pipe(stream);
+
+        stream.on('close', () => resolve());
+        archive.finalize();
+    });
+}
+
+// Start the connection to the Websim room
+connectToWebsim();
