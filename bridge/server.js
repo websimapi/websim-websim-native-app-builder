@@ -74,13 +74,27 @@ async function handleBuildRequest(ws, request) {
         output.on('close', () => {
             sendStatus(`Zipping complete. Sending ${archive.pointer()} total bytes.`, 'success');
             
-            // Send the zip file back as binary data
             fs.readFile(finalZipPath, (err, data) => {
                 if (err) {
                     sendStatus(`Failed to read zip file: ${err.message}`, 'error');
                     return;
                 }
-                ws.send(data, { binary: true });
+
+                // Create a JSON payload with metadata
+                const metadata = JSON.stringify({
+                    fromClientId: request.fromClientId,
+                    appName: request.appName,
+                    platform: request.platform
+                });
+                
+                // Create a separator
+                const separator = Buffer.from('\n---\n');
+
+                // Combine metadata, separator, and zip data into a single buffer
+                const combinedBuffer = Buffer.concat([Buffer.from(metadata), separator, data]);
+
+                // Send the combined buffer
+                ws.send(combinedBuffer, { binary: true });
                 
                 // Cleanup
                 fs.rm(outputDir, { recursive: true, force: true }, () => {});
@@ -112,4 +126,3 @@ async function handleBuildRequest(ws, request) {
         archive.finalize();
     });
 }
-

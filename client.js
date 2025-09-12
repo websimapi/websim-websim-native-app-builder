@@ -168,15 +168,41 @@ function handlePresenceUpdateRequest(updateRequest, fromClientId) {
 async function handleBridgeMessage(event) {
     // Check if data is binary (the zip file)
     if (event.data instanceof Blob) {
-        const file = new File([event.data], "build.zip", { type: "application/zip" });
-        const fromClientId = event.target.lastRequest.fromClientId;
-        const appName = event.target.lastRequest.appName;
+        // The first part of the blob is our JSON metadata.
+        const blob = event.data;
+        
+        // Find the separator to distinguish JSON from the zip data
+        const separator = new TextEncoder().encode('\n---\n');
+        const dataArray = await blob.arrayBuffer();
+        
+        let separatorIndex = -1;
+        // Search for the separator in the ArrayBuffer
+        for (let i = 0; i < dataArray.byteLength - separator.byteLength + 1; i++) {
+            const subArray = new Uint8Array(dataArray, i, separator.byteLength);
+            if (subArray.every((val, index) => val === separator[index])) {
+                separatorIndex = i;
+                break;
+            }
+        }
+        
+        if (separatorIndex === -1) {
+            logTo(CREATOR_LOG, 'Could not parse build data from bridge.', 'error');
+            console.error('Separator not found in binary message from bridge.');
+            return;
+        }
 
-        logTo(CREATOR_LOG, `Received ${appName}.zip from bridge. Uploading...`, 'info');
-        room.send({ type: 'status-update', requesterId: fromClientId, message: `Build for '${appName}' complete! Uploading file...` });
+        const jsonPart = new TextDecoder().decode(new Uint8Array(dataArray, 0, separatorIndex));
+        const zipPart = new Blob([dataArray.slice(separatorIndex + separator.byteLength)], { type: 'application/zip' });
 
         try {
-            const url = await window.websim.uploadFile(file);
+            const { fromClientId, appName } = JSON.parse(jsonPart);
+            const fileName = `${appName.replace(/[^a-zA-Z0-9\-]/g, '')}.zip`;
+            const file = new File([zipPart], fileName, { type: "application/zip" });
+
+            logTo(CREATOR_LOG, `Received ${fileName} from bridge. Uploading...`, 'info');
+            room.send({ type: 'status-update', requesterId: fromClientId, message: `Build for '${appName}' complete! Uploading file...` });
+
+            const url = await window.websim.upload(file);
             logTo(CREATOR_LOG, `Upload complete! URL: ${url}`, 'success');
             
             // Send final link to user
@@ -188,26 +214,32 @@ async function handleBridgeMessage(event) {
             });
 
         } catch (error) {
-            console.error("Upload failed", error);
-            logTo(CREATOR_LOG, `File upload failed: ${error.message}`, 'error');
-            room.send({ type: 'status-update', requesterId: fromClientId, message: `Build for '${appName}' failed during upload.`, level: 'error' });
+            console.error("Upload or processing failed", error);
+            const errorMessage = `File processing/upload failed: ${error.message}`;
+            logTo(CREATOR_LOG, errorMessage, 'error');
+            try {
+                const { fromClientId, appName } = JSON.parse(jsonPart);
+                room.send({ type: 'status-update', requesterId: fromClientId, message: `Build for '${appName}' failed during upload.`, level: 'error' });
+            } catch(e) {
+                 // ignore if we can't even parse json
+            }
         }
-
     } else {
         // Assume JSON for status updates
         try {
             const data = JSON.parse(event.data);
-            if (data.type === 'build-command-response') {
-                bridgeSocket.lastRequest = data.originalRequest;
+            if (data.type === 'status') {
+                 logTo(CREATOR_LOG, `Bridge: ${data.message}`, data.level);
+                // Relay status to the requester
+                if (data.originalRequest && data.originalRequest.fromClientId) {
+                    room.send({
+                        type: 'status-update',
+                        requesterId: data.originalRequest.fromClientId,
+                        message: data.message,
+                        level: data.level
+                    });
+                }
             }
-            logTo(CREATOR_LOG, `Bridge: ${data.message}`, data.level);
-            // Relay status to the requester
-            room.send({
-                type: 'status-update',
-                requesterId: data.originalRequest.fromClientId,
-                message: data.message,
-                level: data.level
-            });
         } catch (e) {
             console.error('Invalid JSON from bridge:', event.data);
         }
