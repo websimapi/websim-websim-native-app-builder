@@ -40,10 +40,11 @@
                 <div class="card">
                     <form id="build-form">
                         <div class="form-group">
-                            <label for="project-select">Select Your Project:</label>
-                            <select id="project-select" required>
-                                <option value="" disabled selected>Loading projects...</option>
-                            </select>
+                            <label for="project-input">Select Project or Enter Websim URL:</label>
+                            <input type="text" id="project-input" list="project-list" placeholder="Start typing project name or paste a URL..." required>
+                            <datalist id="project-list">
+                                <!-- Options will be populated by JS -->
+                            </datalist>
                         </div>
 
                         <div class="form-group">

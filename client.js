@@ -4,7 +4,8 @@ const CREATOR_PANEL = document.getElementById('creator-panel');
 const REQUESTER_PANEL = document.getElementById('requester-panel');
 const LOADING_VIEW = document.getElementById('loading-view');
 
-const PROJECT_SELECT = document.getElementById('project-select');
+const PROJECT_INPUT = document.getElementById('project-input');
+const PROJECT_LIST = document.getElementById('project-list');
 const PLATFORM_SELECT = document.getElementById('platform-select');
 const APP_NAME_INPUT = document.getElementById('app-name');
 const BUILD_FORM = document.getElementById('build-form');
@@ -22,6 +23,7 @@ let room;
 let isCreator = false;
 let creatorId = null;
 let currentUserId = null;
+let userProjects = []; // To store fetched projects
 
 function logTo(element, message, level = 'info') {
     const p = document.createElement('p');
@@ -67,35 +69,34 @@ async function setupRequester() {
     try {
         const user = await window.websim.getUser();
         if (!user) {
-            logTo(REQUESTER_LOG, "Could not identify user.", 'error');
-            return;
-        }
-        
-        const response = await fetch(`https://websim.com/api/v1/users/${user.username}/sites`);
-        const body = await response.json();
-
-        if (body.data && body.data.length > 0) {
-            PROJECT_SELECT.innerHTML = '<option value="" disabled selected>Select a project</option>';
-            body.data.forEach(site => {
-                const option = document.createElement('option');
-                option.value = `https://websim.com/sites/${site.id}`;
-                option.textContent = site.title || `Untitled (${site.id})`;
-                option.dataset.name = (site.title || "My-App").replace(/\s+/g, '-');
-                PROJECT_SELECT.appendChild(option);
-            });
+            logTo(REQUESTER_LOG, "Could not identify user. Manual URL entry is still available.", 'warn');
+            PROJECT_INPUT.placeholder = "Please enter a valid Websim URL";
         } else {
-            PROJECT_SELECT.innerHTML = '<option value="" disabled selected>No projects found</option>';
+             const response = await fetch(`https://websim.com/api/v1/users/${user.username}/sites`);
+             const body = await response.json();
+    
+            if (body.data && body.data.length > 0) {
+                userProjects = body.data;
+                PROJECT_LIST.innerHTML = ''; // Clear previous
+                userProjects.forEach(site => {
+                    const option = document.createElement('option');
+                    // Value is what's shown and put in the input field
+                    option.value = site.title || `Untitled (${site.id})`;
+                    PROJECT_LIST.appendChild(option);
+                });
+            } else {
+                logTo(REQUESTER_LOG, "No projects found for your account. You can enter a URL manually.", 'info');
+            }
         }
     } catch (error) {
         console.error("Failed to fetch projects", error);
-        PROJECT_SELECT.innerHTML = '<option value="" disabled selected>Error loading projects</option>';
-        logTo(REQUESTER_LOG, "Failed to load your projects.", 'error');
+        logTo(REQUESTER_LOG, "Failed to load your projects. You can enter a URL manually.", 'warn');
     }
 
-    PROJECT_SELECT.addEventListener('change', (e) => {
-        const selectedOption = e.target.options[e.target.selectedIndex];
-        if (selectedOption && selectedOption.dataset.name) {
-            APP_NAME_INPUT.value = selectedOption.dataset.name;
+    PROJECT_INPUT.addEventListener('input', (e) => {
+        const selectedProject = userProjects.find(p => (p.title || `Untitled (${p.id})`) === e.target.value);
+        if (selectedProject) {
+            APP_NAME_INPUT.value = (selectedProject.title || "My-App").replace(/\s+/g, '-');
         }
     });
 
@@ -213,28 +214,97 @@ async function handleBridgeMessage(event) {
     }
 }
 
+function convertToNativefierUrl(url) {
+    try {
+        const urlObj = new URL(url);
+        const hostname = urlObj.hostname;
+        const pathname = urlObj.pathname;
+
+        let username, sitePath;
+
+        if (hostname.endsWith('websim.com') || hostname.endsWith('websim.ai')) {
+             // Format: https://websim.com/@username/path
+            const match = pathname.match(/^\/@([^/]+)\/(.+)$/);
+            if (match) {
+                username = match[1];
+                sitePath = match[2];
+            } else {
+                // Format: https://websim.com/sites/site-id
+                const siteMatch = pathname.match(/^\/sites\/([^/]+)$/);
+                 if (siteMatch) {
+                    return url; // It's already in a good format, let nativefier handle it
+                 }
+                return null;
+            }
+        } else if(hostname.endsWith('.on.websim.com')) {
+            // Already in nativefier format, just return it.
+            return url;
+        } else {
+            return null;
+        }
+
+        if (username && sitePath) {
+            return `https://` + `${sitePath}--${username}.on.websim.com`;
+        }
+
+        return null;
+    } catch (e) {
+        return null;
+    }
+}
+
 // User submits the build form
 function handleBuildRequest(e) {
     e.preventDefault();
     SUBMIT_BUTTON.disabled = true;
     SUBMIT_BUTTON.textContent = 'Requesting...';
 
-    const projectUrl = PROJECT_SELECT.value;
+    const inputValue = PROJECT_INPUT.value;
     const platform = PLATFORM_SELECT.value;
     const appName = APP_NAME_INPUT.value;
 
-    if (!projectUrl || !platform || !appName) {
+    if (!inputValue || !platform || !appName) {
         logTo(REQUESTER_LOG, 'Please fill out all fields.', 'error');
         SUBMIT_BUTTON.disabled = false;
         SUBMIT_BUTTON.textContent = 'Request Build';
         return;
     }
+
+    let projectUrl = null;
+
+    // Check if the input value matches a project from the datalist
+    const selectedProject = userProjects.find(p => (p.title || `Untitled (${p.id})`) === inputValue);
+    if (selectedProject) {
+        projectUrl = `https://websim.com/sites/${selectedProject.id}`;
+    } else {
+        // Otherwise, treat as a manual URL and try to convert it
+        projectUrl = convertToNativefierUrl(inputValue);
+        if (!projectUrl) {
+             projectUrl = `https://websim.com/sites/${inputValue}`; // Fallback for raw site ID
+        }
+    }
     
+    // Final check for a valid URL
+    let finalUrl = null;
+    try {
+        new URL(projectUrl); // test if it's a valid URL string
+        finalUrl = projectUrl;
+    } catch (error) {
+         finalUrl = convertToNativefierUrl(projectUrl);
+    }
+    
+    if (!finalUrl) {
+         logTo(REQUESTER_LOG, `Invalid project or URL provided: "${inputValue}"`, 'error');
+         SUBMIT_BUTTON.disabled = false;
+         SUBMIT_BUTTON.textContent = 'Request Build';
+         return;
+    }
+
     logTo(REQUESTER_LOG, `Sending build request for '${appName}' on ${platform}...`);
     
     room.requestPresenceUpdate(creatorId, {
         type: 'build-request',
-        url: projectUrl,
+        url: finalUrl,
         platform,
         appName
     });
