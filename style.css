@@ -124,6 +124,12 @@ select {
     background-color: var(--primary-hover-color);
 }
 
+.button.large {
+    padding: 0.9rem 1.8rem;
+    font-size: 1.1rem;
+    font-weight: 700;
+}
+
 #submit-build:disabled {
     background-color: #a0a0a0;
     cursor: not-allowed;

@@ -16,7 +16,7 @@ const BRIDGE_STATUS = document.getElementById('bridge-status');
 const CREATOR_LOG = document.getElementById('creator-log');
 const REQUESTER_LOG = document.getElementById('requester-log');
 
-const BRIDGE_WEBSOCKET_URL = "ws://localhost:3001";
+const BRIDGE_WEBSOCKET_URL = "ws://127.0.0.1:3001";
 let bridgeSocket;
 
 let room;
@@ -381,7 +381,7 @@ async function createBridgeZip() {
   },
   "dependencies": {
     "archiver": "^7.0.1",
-    "nativefier": "latest",
+    "nativefier": "50.0.1",
     "ws": "^8.17.0"
   }
 }`;
