@@ -350,8 +350,9 @@ function handleBuildRequest(e) {
 // All clients listen for general room messages
 function handleRoomMessages(event) {
     const { data } = event;
-    if (data.requesterId !== currentUserId) {
-        return; // Ignore messages not for me
+    // Only process messages intended for this client
+    if (data.requesterId && data.requesterId !== currentUserId) {
+        return; 
     }
     
     switch (data.type) {
@@ -372,16 +373,17 @@ async function createBridgeZip() {
     
     const packageJsonContent = `{
   "name": "websim-nativefier-bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Local bridge to run Nativefier for Websim.",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "install-nativefier": "npm install nativefier@latest"
   },
   "dependencies": {
-    "archiver": "^6.0.1",
-    "nativefier": "^50.1.0",
-    "ws": "^8.14.2"
+    "archiver": "^7.0.1",
+    "nativefier": "^52.1.0",
+    "ws": "^8.17.0"
   }
 }`;
     const serverJsContent = await (await fetch('bridge/server.js')).text();

@@ -33,16 +33,24 @@ wss.on('connection', ws => {
     ws.on('close', () => {
         console.log('Client disconnected.');
     });
+
+    ws.on('error', (error) => {
+        console.error('WebSocket error:', error);
+    });
 });
 
 async function handleBuildRequest(ws, request) {
     const { url, platform, appName, fromClientId } = request;
     const sanitizedAppName = appName.replace(/[^a-zA-Z0-9\-]/g, '');
+    // Use a unique directory for each build to prevent conflicts
     const outputDir = path.join(BUILDS_DIR, `${sanitizedAppName}-${platform}-${Date.now()}`);
 
     const sendStatus = (message, level = 'info') => {
         console.log(`[${level.toUpperCase()}] ${message}`);
-        ws.send(JSON.stringify({ type: 'status', message, level, originalRequest: request }));
+        // Ensure ws is still open before sending
+        if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'status', message, level, originalRequest: request }));
+        }
     };
     
     sendStatus(`Starting build for ${appName} on ${platform}...`);
@@ -58,21 +66,22 @@ async function handleBuildRequest(ws, request) {
     exec(nativefierCommand, (error, stdout, stderr) => {
         if (error) {
             sendStatus(`Nativefier execution failed: ${error.message}`, 'error');
-            console.error(`stderr: ${stderr}`);
+            console.error(`Nativefier stderr: ${stderr}`);
             return;
         }
 
-        console.log(`stdout: ${stdout}`);
+        console.log(`Nativefier stdout: ${stdout}`);
         sendStatus('Nativefier build successful. Zipping output...', 'success');
 
         const finalZipPath = path.join(BUILDS_DIR, `${sanitizedAppName}-${platform}.zip`);
         const output = fs.createWriteStream(finalZipPath);
         const archive = archiver('zip', {
-            zlib: { level: 9 }
+            zlib: { level: 9 } // Sets the compression level.
         });
 
         output.on('close', () => {
-            sendStatus(`Zipping complete. Sending ${archive.pointer()} total bytes.`, 'success');
+            const totalBytes = archive.pointer();
+            sendStatus(`Zipping complete. Sending ${totalBytes} bytes.`, 'success');
             
             fs.readFile(finalZipPath, (err, data) => {
                 if (err) {
@@ -87,25 +96,32 @@ async function handleBuildRequest(ws, request) {
                     platform: request.platform
                 });
                 
-                // Create a separator
+                // Create a separator to distinguish metadata from file data
                 const separator = Buffer.from('\n---\n');
 
                 // Combine metadata, separator, and zip data into a single buffer
                 const combinedBuffer = Buffer.concat([Buffer.from(metadata), separator, data]);
 
-                // Send the combined buffer
-                ws.send(combinedBuffer, { binary: true });
+                // Send the combined buffer as a binary message
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(combinedBuffer, { binary: true });
+                }
                 
-                // Cleanup
-                fs.rm(outputDir, { recursive: true, force: true }, () => {});
-                fs.rm(finalZipPath, { force: true }, () => {});
+                // Cleanup build artifacts
+                fs.rm(outputDir, { recursive: true, force: true }, (rmErr) => {
+                    if(rmErr) console.error(`Failed to delete build directory: ${outputDir}`, rmErr);
+                });
+                fs.rm(finalZipPath, { force: true }, (rmErr) => {
+                    if(rmErr) console.error(`Failed to delete zip file: ${finalZipPath}`, rmErr);
+                });
             });
         });
 
         archive.on('warning', (err) => {
             if (err.code === 'ENOENT') {
-                console.warn(err);
+                console.warn('Archiver warning:', err);
             } else {
+                sendStatus(`Archiver warning: ${err.message}`, 'warn');
                 throw err;
             }
         });
@@ -116,13 +132,25 @@ async function handleBuildRequest(ws, request) {
         });
 
         archive.pipe(output);
-        // The output of nativefier is a directory. Find the app directory inside it.
-        const appDirName = fs.readdirSync(outputDir)[0];
-        if(!appDirName) {
-             sendStatus(`Could not find app directory in ${outputDir}`, 'error');
-             return;
+
+        // Nativefier creates the app in a sub-directory inside the outputDir. We need to find it.
+        try {
+            const buildSubDirs = fs.readdirSync(outputDir, { withFileTypes: true })
+                .filter(dirent => dirent.isDirectory())
+                .map(dirent => dirent.name);
+
+            if (buildSubDirs.length === 0) {
+                 sendStatus(`Could not find app directory in ${outputDir}`, 'error');
+                 return;
+            }
+            // Usually there is only one directory, which contains the built app.
+            const appDirName = buildSubDirs[0];
+            console.log(`Found app directory to zip: ${appDirName}`);
+            // Add the directory to the zip archive, placing its contents at the root of the zip.
+            archive.directory(path.join(outputDir, appDirName), false);
+            archive.finalize();
+        } catch (dirError) {
+            sendStatus(`Error reading build output directory: ${dirError.message}`, 'error');
         }
-        archive.directory(path.join(outputDir, appDirName), appName);
-        archive.finalize();
     });
 }
