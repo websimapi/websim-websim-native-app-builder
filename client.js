@@ -3,6 +3,7 @@ import JSZip from 'jszip';
 const CREATOR_PANEL = document.getElementById('creator-panel');
 const REQUESTER_PANEL = document.getElementById('requester-panel');
 const LOADING_VIEW = document.getElementById('loading-view');
+const DOWNLOAD_BRIDGE_BUTTON = document.getElementById('download-bridge-button');
 
 const PROJECT_INPUT = document.getElementById('project-input');
 const PROJECT_LIST = document.getElementById('project-list');
@@ -57,7 +58,7 @@ function setupUI() {
     LOADING_VIEW.classList.add('hidden');
     if (isCreator) {
         CREATOR_PANEL.classList.remove('hidden');
-        // DOWNLOAD_BRIDGE_BUTTON.classList.remove('hidden');
+        DOWNLOAD_BRIDGE_BUTTON.classList.remove('hidden');
     } else {
         REQUESTER_PANEL.classList.remove('hidden');
     }
@@ -104,6 +105,7 @@ async function setupRequester() {
 
 function setupCreator() {
     logTo(CREATOR_LOG, "Creator panel initialized. Waiting for bridge heartbeat...");
+    DOWNLOAD_BRIDGE_BUTTON.addEventListener('click', handleBridgeDownload);
     // No direct connection needed anymore. We wait for a message from the bridge.
     resetHeartbeatTimer();
 }
@@ -305,39 +307,99 @@ function handleBuildRequest(e) {
 
 // Generate the bridge.zip file on the fly for download
 async function createBridgeZip() {
-    const zip = new JSZip();
-    const folder = zip.folder('websim-nativefier-bridge');
+    DOWNLOAD_BRIDGE_BUTTON.textContent = 'Preparing Download...';
+    DOWNLOAD_BRIDGE_BUTTON.style.pointerEvents = 'none';
     
-    const packageJsonContent = `{
-  "name": "websim-nativefier-bridge",
-  "version": "1.3.0",
-  "description": "Local bridge to run Nativefier for Websim.",
-  "main": "server.js",
-  "scripts": {
-    "start": "node server.js"
-  },
-  "dependencies": {
-    "archiver": "^7.0.1",
-    "isomorphic-ws": "^5.0.0",
-    "nativefier": "50.0.1",
-    "ws": "^8.17.0"
-  }
-}`;
-    const serverJsContent = await (await fetch('bridge/server.js')).text();
-    const readmeContent = await (await fetch('bridge/README.md')).text();
+    try {
+        const zip = new JSZip();
+        const folder = zip.folder('websim-nativefier-bridge');
+        
+        const project = await window.websim.getCurrentProject();
+        if (!project) {
+            throw new Error("Could not get current project information.");
+        }
 
-    folder.file('package.json', packageJsonContent);
-    folder.file('server.js', serverJsContent);
-    folder.file('README.md', readmeContent);
+        // Generate a temporary, scoped token for the bridge
+        const tokenResponse = await window.websim.fetchApi({
+             url: `/api/v1/projects/${project.id}/tokens`,
+             options: {
+                 method: 'POST',
+                 headers: { 'Content-Type': 'application/json' },
+                 body: JSON.stringify({
+                     description: 'Temporary token for Nativefier Bridge',
+                     scopes: ['read:room', 'write:room', 'write:files'],
+                     expiresIn: 86400 // 24 hours
+                 }),
+             }
+        });
+        
+        const tokenBody = await new Response(tokenResponse.body).json();
+        if (tokenResponse.status !== 200) {
+            console.error('Token generation failed:', tokenBody);
+            throw new Error(`Failed to generate bridge token: ${tokenBody.message || 'Unknown error'}`);
+        }
+        const creatorToken = tokenBody.token;
 
-    const zipBlob = await zip.generateAsync({ type: 'blob' });
-    const zipUrl = URL.createObjectURL(zipBlob);
-    
-    const downloadLink = document.querySelector('a[href="bridge.zip"]');
-    downloadLink.href = zipUrl;
+        const configContent = `// This file is auto-generated. Do not edit.
+module.exports = {
+    WEBSIM_PROJECT_ID: "${project.id}",
+    WEBSIM_CREATOR_TOKEN: "${creatorToken}"
+};`;
+
+        const packageJsonContent = `{
+      "name": "websim-nativefier-bridge",
+      "version": "1.4.0",
+      "description": "Local bridge to run Nativefier for Websim.",
+      "main": "server.js",
+      "scripts": {
+        "start": "node server.js"
+      },
+      "dependencies": {
+        "archiver": "^7.0.1",
+        "isomorphic-ws": "^5.0.0",
+        "nativefier": "50.0.1",
+        "ws": "^8.17.0"
+      }
+    }`;
+        const serverJsContent = await (await fetch('bridge/server.js')).text();
+        const readmeContent = await (await fetch('bridge/README.md')).text();
+
+        folder.file('package.json', packageJsonContent);
+        folder.file('server.js', serverJsContent);
+        folder.file('README.md', readmeContent);
+        folder.file('config.js', configContent);
+
+        const zipBlob = await zip.generateAsync({ type: 'blob' });
+        
+        return {
+            blob: zipBlob,
+            fileName: 'websim-nativefier-bridge.zip'
+        };
+
+    } catch (err) {
+        console.error("Failed to create bridge zip:", err);
+        logTo(CREATOR_LOG, `Error creating bridge package: ${err.message}`, 'error');
+        return null;
+    } finally {
+        DOWNLOAD_BRIDGE_BUTTON.textContent = 'Download Node.js Bridge';
+        DOWNLOAD_BRIDGE_BUTTON.style.pointerEvents = 'auto';
+    }
+}
+
+async function handleBridgeDownload(event) {
+    event.preventDefault();
+    const zipFile = await createBridgeZip();
+    if(zipFile) {
+        const url = URL.createObjectURL(zipFile.blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = zipFile.fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        logTo(CREATOR_LOG, 'Bridge package downloaded successfully. Follow the README inside the zip file to run it.', 'success');
+    }
 }
 
 main();
-
-// Run zip creation immediately, it doesn't need to wait for main()
-createBridgeZip().catch(err => console.error("Failed to create bridge zip:", err));

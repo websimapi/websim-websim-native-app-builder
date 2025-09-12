@@ -7,9 +7,7 @@ const { createReadStream, createWriteStream, readFile, rm } = require('fs');
 const { Readable } = require('stream');
 const { finished } = require('stream/promises');
 
-// This script needs to be run with the project ID and creator token as command-line arguments.
-// e.g., node server.js your-project-id-from-url your-creator-secret-token
-
+// This script reads its configuration from config.js, which is generated at download time.
 const BUILDS_DIR = path.join(__dirname, 'builds');
 
 if (!fs.existsSync(BUILDS_DIR)) {
@@ -17,13 +15,22 @@ if (!fs.existsSync(BUILDS_DIR)) {
 }
 
 // --- Websim Connection Logic ---
-const WEBSIM_PROJECT_ID = process.argv[2];
-const WEBSIM_CREATOR_TOKEN = process.argv[3];
+let WEBSIM_PROJECT_ID;
+let WEBSIM_CREATOR_TOKEN;
+
+try {
+    const config = require('./config.js');
+    WEBSIM_PROJECT_ID = config.WEBSIM_PROJECT_ID;
+    WEBSIM_CREATOR_TOKEN = config.WEBSIM_CREATOR_TOKEN;
+} catch (error) {
+    console.error("FATAL: Could not load config.js.");
+    console.error("This file should be generated automatically when you download the bridge from your Websim page.");
+    process.exit(1);
+}
 
 if (!WEBSIM_PROJECT_ID || !WEBSIM_CREATOR_TOKEN) {
-    console.error("FATAL: Missing project ID or creator token.");
-    console.error("Usage: npm start -- <WEBSIM_PROJECT_ID> <WEBSIM_CREATOR_TOKEN>");
-    console.error("You can get these from your project's 'Settings' -> 'API Access' tab.");
+    console.error("FATAL: Missing project ID or creator token in config.js.");
+    console.error("Please re-download the bridge from your Websim page.");
     process.exit(1);
 }
 
